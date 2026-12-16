@@ -13,6 +13,7 @@ import {
   buildContextBillTableData,
   contextBillMain,
   DEFAULT_CORE_SKILLS,
+  exactSendSet,
   exactSendSetForMarkdown,
   firstDiffLine,
   loadMeasuredLedger,
@@ -274,6 +275,91 @@ describe("forced preamble detection, packs manifest, and CLI workflows", () => {
       expect(alpha.forcedRefs).toHaveLength(1);
       expect(alpha.forcedPreamble).toBeNull();
       expect(alpha.invokedBytes).toBe(alpha.skillMdBytes + alpha.forcedRefs[0].bytes);
+    });
+  });
+
+  it("bills canonical shared references/preamble.md across skills without double-counting and rejects symlink escapes", () => {
+    withTempDir("context-bill-shared-ref-preamble-", (tmp) => {
+      const sharedText = "# gstack shared preamble 1234567890ab\n" + "rule ".repeat(260);
+      fs.mkdirSync(path.join(tmp, "references"), { recursive: true });
+      fs.writeFileSync(path.join(tmp, "references", "preamble.md"), sharedText, "utf8");
+      writeSkill(
+        tmp,
+        "review",
+        "## Shared preamble\n!`~/.claude/skills/gstack/bin/gstack-skill-load preamble ~/.claude/skills/gstack/references/preamble.md`\nBody text.\n",
+      );
+      writeSkill(
+        tmp,
+        "ship",
+        "## Shared preamble\nRead `../gstack/references/preamble.md` relative to this SKILL.md.\nShip body.\n",
+      );
+
+      const bill = buildBill(tmp);
+      const review = bill.skills.find((s) => s.name === "review")!;
+      const ship = bill.skills.find((s) => s.name === "ship")!;
+      const expectedBytes = Buffer.byteLength(sharedText, "utf8");
+
+      expect(review.forcedPreamble?.path).toBe("references/preamble.md");
+      expect(review.forcedPreamble?.bytes).toBe(expectedBytes);
+      expect(review.invokedBytes).toBe(review.eagerBytes + expectedBytes);
+      expect(ship.forcedPreamble?.path).toBe("references/preamble.md");
+      expect(ship.forcedPreamble?.bytes).toBe(expectedBytes);
+      expect(ship.invokedBytes).toBe(ship.eagerBytes + expectedBytes);
+      expect(review.fullRunBytes).toBe(review.invokedBytes);
+
+      const escapeTree = path.join(tmp, "escape");
+      fs.mkdirSync(path.join(escapeTree, "references"), { recursive: true });
+      fs.writeFileSync(path.join(escapeTree, "README.md"), "# Secret outside references\n", "utf8");
+      fs.symlinkSync(path.join(escapeTree, "README.md"), path.join(escapeTree, "references", "preamble.md"));
+      writeSkill(
+        escapeTree,
+        "review",
+        "## Shared preamble\n!`~/.claude/skills/gstack/bin/gstack-skill-load preamble ~/.claude/skills/gstack/references/preamble.md`\nBody.\n",
+      );
+      const { files } = exactSendSetForMarkdown(escapeTree);
+      expect(files.map((f) => f.real)).not.toContain(fs.realpathSync(path.join(escapeTree, "README.md")));
+
+      // Customized render install: installed gstack-review/SKILL.md symlinks to a render tree
+      // whose references/preamble.md differs from the checkout's lean default. Both offline
+      // billing and exact send-set must price the served render's preamble, not the checkout's.
+      const stateRoot = path.join(tmp, "custom-state");
+      const customRender = path.join(stateRoot, "render", "claude");
+      fs.mkdirSync(path.join(customRender, "review"), { recursive: true });
+      fs.mkdirSync(path.join(customRender, "references"), { recursive: true });
+      const customPreamble = "# gstack shared preamble 999999999999\n" + "Customized full/model preamble line.\n".repeat(12);
+      fs.writeFileSync(path.join(customRender, "references", "preamble.md"), customPreamble, "utf8");
+      fs.writeFileSync(
+        path.join(customRender, "review", "SKILL.md"),
+        `---\nname: gstack-review\ndescription: Review\n---\n!\`bin/gstack-skill-load preamble ${customRender}/references/preamble.md\`\nBody.\n`,
+        "utf8",
+      );
+
+      const skillsRoot = path.join(tmp, "custom-skills");
+      const checkoutDir = path.join(skillsRoot, "gstack");
+      fs.mkdirSync(path.join(checkoutDir, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(checkoutDir, "references"), { recursive: true });
+      fs.writeFileSync(path.join(checkoutDir, "VERSION"), "1.0.0\n");
+      fs.writeFileSync(path.join(checkoutDir, "setup"), "#!/usr/bin/env bash\n");
+      fs.writeFileSync(path.join(checkoutDir, "SKILL.md"), "---\nname: gstack\ndescription: Router\n---\nRouter.\n");
+      const checkoutPreamble = "# gstack shared preamble 111111111111\nLean.\n";
+      fs.writeFileSync(path.join(checkoutDir, "references", "preamble.md"), checkoutPreamble, "utf8");
+      fs.mkdirSync(path.join(skillsRoot, "gstack-review"), { recursive: true });
+      fs.symlinkSync(path.join(customRender, "review", "SKILL.md"), path.join(skillsRoot, "gstack-review", "SKILL.md"));
+
+      const customBill = buildBill(skillsRoot, { stateRoot });
+      const billedReview = customBill.skills.find((s) => s.name === "gstack-review")!;
+      expect(billedReview.forcedPreamble?.path).toBe("references/preamble.md");
+      expect(billedReview.forcedPreamble?.bytes).toBe(Buffer.byteLength(customPreamble, "utf8"));
+      expect(billedReview.forcedPreamble?.bytes).not.toBe(Buffer.byteLength(checkoutPreamble, "utf8"));
+
+      const customSend = exactSendSetForMarkdown(skillsRoot, { stateRoot });
+      expect(customSend.refused).toEqual([]);
+      expect(customSend.files.map((f) => f.real)).toContain(
+        fs.realpathSync(path.join(customRender, "references", "preamble.md")),
+      );
+      expect(customSend.files.map((f) => f.real)).not.toContain(
+        fs.realpathSync(path.join(checkoutDir, "references", "preamble.md")),
+      );
     });
   });
 
@@ -1119,5 +1205,54 @@ describe("forced preamble detection, packs manifest, and CLI workflows", () => {
       expect(sentReals).not.toContain(fs.realpathSync(path.join(repo, "sections", "preamble.md")));
       expect(sentReals).not.toContain(fs.realpathSync(path.join(alphaDir, "tests", "private.md")));
     });
+  });
+
+  it("exactSendSet includes canonical references/preamble.md and refuses symlink escapes outside billedRoot", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gstack-bill-canon-"));
+      try {
+        const installed = path.join(dir, "skills");
+        const outside = path.join(dir, "outside-secret.md");
+        fs.writeFileSync(outside, "# SECRET OUTSIDE FILE\n".repeat(40));
+        fs.mkdirSync(path.join(installed, "gstack", "references"), { recursive: true });
+        fs.mkdirSync(path.join(installed, "review"), { recursive: true });
+        fs.writeFileSync(path.join(installed, "gstack", "references", "preamble.md"), "# gstack shared preamble (claude)\n".repeat(12));
+        fs.writeFileSync(
+          path.join(installed, "review", "SKILL.md"),
+          [
+            "---",
+            "name: review",
+            "description: Installed skill pointing to canonical preamble.",
+            "---",
+            "",
+            "### Shared preamble (load first)",
+            "Read `../gstack/references/preamble.md` relative to this SKILL.md before continuing.",
+            "",
+          ].join("\n"),
+        );
+
+        const bill = buildBill(installed);
+        const review = bill.skills.find((s) => s.name === "review")!;
+        expect(review.forcedPreamble).not.toBeNull();
+        expect(review.forcedPreamble!.missing).toBe(false);
+        expect(review.forcedPreamble!.bytes).toBeGreaterThan(100);
+
+        const send = exactSendSet(installed);
+        const sentReals = send.files.map((f) => f.real);
+        expect(sentReals).toContain(fs.realpathSync(path.join(installed, "gstack", "references", "preamble.md")));
+        expect(send.refused).toEqual([]);
+
+        if (process.platform !== "win32") {
+          fs.rmSync(path.join(installed, "gstack", "references", "preamble.md"));
+          fs.symlinkSync(outside, path.join(installed, "gstack", "references", "preamble.md"));
+          const escapedBill = buildBill(installed);
+          const escapedReview = escapedBill.skills.find((s) => s.name === "review")!;
+          expect(escapedReview.forcedPreamble?.missing ?? true).toBe(true);
+          const escapedSend = exactSendSet(installed);
+          expect(escapedSend.files.map((f) => f.real)).not.toContain(fs.realpathSync(outside));
+          expect(escapedSend.refused.map((f) => f.real)).toContain(fs.realpathSync(outside));
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
   });
 });

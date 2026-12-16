@@ -197,6 +197,7 @@ export function contentClass(key: string): string {
   if (/references[/\\]legacy[/\\]/.test(key)) return "legacy";
   if (/references[/\\](artifacts|sections|support)[/\\]/.test(key)) return "artifact";
   if (/(^|[/\\])SKILL\.md$/.test(key)) return "skillmd";
+  if (/references[/\\]preamble\.md$/.test(key)) return "other";
   if (/references[/\\]/.test(key)) return "reference";
   return "other";
 }
@@ -307,11 +308,89 @@ function extractForcedRefPaths(text: string): string[] {
   return out;
 }
 
-const PREAMBLE_LOAD_CMD = /!`\s*[^\n`]*gstack-skill-load\s+preamble\s+[^\n`]*sections\/preamble\.md\s*`/;
-const PREAMBLE_READ_PROSE = /\bRead\s+(?:`[^`\n]*sections\/preamble\.md`|[^\s`]*sections\/preamble\.md\b)/;
+const PREAMBLE_LOAD_CMD = /!`\s*[^\n`]*gstack-skill-load\s+preamble\s+([^\n`]*?(references|sections)\/preamble\.md)\s*`/;
+const PREAMBLE_READ_PROSE = /\bRead\s+(?:`([^`\n]*?(references|sections)\/preamble\.md)`|([^\s`]*?(references|sections)\/preamble\.md)\b)/;
 
-/** Detect when SKILL.md forces loading `sections/preamble.md` on every invocation. */
-function detectForcedPreamble(skillDir: string, text: string, tokensOf: TokensOf): RefEntry | null {
+function expandExplicitPreambleRef(skillDir: string, rawRef?: string): string | undefined {
+  if (!rawRef) return undefined;
+  const trimmed = rawRef.trim();
+  if (!trimmed || trimmed.includes("$")) return undefined;
+  if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
+  return path.resolve(skillDir, trimmed);
+}
+
+function allowedPreambleBases(
+  billedRoot?: string,
+  sourceCtx?: SkillSourceContext,
+  checkout?: string,
+): string[] {
+  const bases = [
+    sourceCtx?.rootReal ?? (billedRoot ? tryRealpath(path.resolve(billedRoot)) : undefined),
+    sourceCtx?.checkout ?? checkout,
+    sourceCtx?.render,
+    sourceCtx?.devRenderedDir,
+    ...(sourceCtx?.renderHostDirs ?? []),
+  ].filter((d): d is string => Boolean(d));
+  return [...new Set(bases)];
+}
+
+function isApprovedPreambleCandidate(candidate: string, allowedBases: readonly string[]): boolean {
+  if (allowedBases.length === 0) return true;
+  const real = tryRealpath(candidate);
+  if (path.basename(real) !== "preamble.md") return false;
+  const parentName = path.basename(path.dirname(real));
+  if (parentName !== "references" && parentName !== "sections") return false;
+  return allowedBases.some((base) => encloses(base, real));
+}
+
+function resolveForcedPreamblePath(
+  skillDir: string,
+  rel: string,
+  billedRoot?: string,
+  checkout?: string,
+  skillMdReal?: string,
+  isRootRouter?: boolean,
+  sourceCtx?: SkillSourceContext,
+  rawRef?: string,
+): string {
+  const bases = allowedPreambleBases(billedRoot, sourceCtx, checkout);
+  if (rel === "references/preamble.md") {
+    const explicit = expandExplicitPreambleRef(skillDir, rawRef);
+    const servedRoot = skillMdReal && path.basename(skillMdReal) === "SKILL.md"
+      ? (isRootRouter ? path.dirname(skillMdReal) : path.resolve(path.dirname(skillMdReal), ".."))
+      : undefined;
+    const candidates = [
+      explicit,
+      servedRoot ? path.join(servedRoot, "references", "preamble.md") : undefined,
+      servedRoot ? path.join(servedRoot, "gstack", "references", "preamble.md") : undefined,
+      billedRoot ? path.join(billedRoot, "references", "preamble.md") : undefined,
+      billedRoot ? path.join(billedRoot, "gstack", "references", "preamble.md") : undefined,
+      checkout ? path.join(checkout, "references", "preamble.md") : undefined,
+      path.join(skillDir, "references", "preamble.md"),
+    ].filter((p): p is string => p !== undefined);
+    for (const candidate of candidates) {
+      if (bytesOf(candidate) == null) continue;
+      if (isApprovedPreambleCandidate(candidate, bases)) return candidate;
+    }
+    for (const candidate of candidates) {
+      if (bytesOf(candidate) != null) return candidate;
+    }
+    return candidates[0] ?? path.join(skillDir, rel);
+  }
+  return path.join(skillDir, rel);
+}
+
+/** Detect when SKILL.md forces loading shared `references/preamble.md` (or legacy `sections/preamble.md`) on every invocation. */
+function detectForcedPreamble(
+  skillDir: string,
+  text: string,
+  tokensOf: TokensOf,
+  billedRoot?: string,
+  checkout?: string,
+  skillMdReal?: string,
+  isRootRouter?: boolean,
+  sourceCtx?: SkillSourceContext,
+): (RefEntry & { resolvedPath?: string }) | null {
   let fence: string | null = null;
   for (const rawLine of text.split(/\r?\n/)) {
     const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
@@ -332,8 +411,23 @@ function detectForcedPreamble(skillDir: string, text: string, tokensOf: TokensOf
       continue;
     }
     if (rawLine.trim().startsWith("|")) continue;
-    if (PREAMBLE_LOAD_CMD.test(rawLine) || PREAMBLE_READ_PROSE.test(rawLine)) {
-      return refEntry(skillDir, "sections/preamble.md", tokensOf);
+    const cmdMatch = PREAMBLE_LOAD_CMD.exec(rawLine);
+    const proseMatch = cmdMatch ? null : PREAMBLE_READ_PROSE.exec(rawLine);
+    if (cmdMatch || proseMatch) {
+      const rawRef = cmdMatch ? cmdMatch[1] : (proseMatch![1] ?? proseMatch![3]);
+      const dirKind = cmdMatch ? cmdMatch[2] : (proseMatch![2] ?? proseMatch![4] ?? "sections");
+      const rel = `${dirKind}/preamble.md`;
+      const bases = allowedPreambleBases(billedRoot, sourceCtx, checkout);
+      const abs = resolveForcedPreamblePath(skillDir, rel, billedRoot, checkout, skillMdReal, isRootRouter, sourceCtx, rawRef);
+      const rawBytes = bytesOf(abs);
+      const ok = rawBytes != null && (rel !== "references/preamble.md" || isApprovedPreambleCandidate(abs, bases));
+      return {
+        path: rel,
+        bytes: ok ? rawBytes : 0,
+        tokens: ok ? tokensOf(abs, rawBytes) : 0,
+        missing: !ok,
+        resolvedPath: abs,
+      };
     }
   }
   return null;
@@ -861,14 +955,23 @@ function collectFullRunExtraRefs(
     ...new Set(
       [
         ...sectionsAllowedRoots,
+        ...uniqueSourceRoots.map((r) => realDirectory(path.join(r, "references"))),
         realDirectory(path.join(ctx.rootReal, "sections")),
+        realDirectory(path.join(ctx.rootReal, "references")),
+        realDirectory(path.join(ctx.rootReal, "gstack", "references")),
         ctx.checkout ? realDirectory(path.join(ctx.checkout, "sections")) : undefined,
+        ctx.checkout ? realDirectory(path.join(ctx.checkout, "references")) : undefined,
+        ctx.devRenderedDir ? realDirectory(path.join(ctx.devRenderedDir, "references")) : undefined,
+        ...ctx.renderHostDirs.map((h) => realDirectory(path.join(h, "references"))),
+        ...ctx.renderHostDirs.map((h) => realDirectory(path.join(h, "gstack", "references"))),
       ].filter((d): d is string => d !== undefined),
     ),
   ];
   const forcedSeeds: { relPosix: string; real: string }[] = [];
   if (forcedPreamble && !forcedPreamble.missing) {
-    const real = tryRealpath(path.join(skillDir, forcedPreamble.path));
+    const resolvedPreamble = (forcedPreamble as RefEntry & { resolvedPath?: string }).resolvedPath
+      ?? resolveForcedPreamblePath(skillDir, forcedPreamble.path, billedRoot, ctx.checkout, skillMdReal, isRootRouter, ctx);
+    const real = tryRealpath(resolvedPreamble);
     if (path.basename(real) === "preamble.md" && preambleAllowedRoots.some((r) => encloses(r, real))) {
       forcedSeeds.push({
         relPosix: forcedPreamble.path.split(path.sep).join("/"),
@@ -945,16 +1048,29 @@ export function parseSkill(
     }
   }
 
-  const forcedPreamble = detectForcedPreamble(skillDir, text, tokensOf);
   const relToRoot = path.relative(path.resolve(billedRoot), path.resolve(skillDir)).split(path.sep).join("/");
   const effectiveIsRootRouter =
     isRootRouter ?? (relToRoot === "_gstack-command" || (relToRoot === "" && fm.name === "gstack"));
+  const skillMdReal = tryRealpath(skillMdPath);
+  const detectedPreamble = detectForcedPreamble(
+    skillDir,
+    text,
+    tokensOf,
+    billedRoot,
+    sourceCtx?.checkout,
+    skillMdReal,
+    effectiveIsRootRouter,
+    sourceCtx,
+  );
+  const forcedPreamble: RefEntry | null = detectedPreamble
+    ? { path: detectedPreamble.path, bytes: detectedPreamble.bytes, tokens: detectedPreamble.tokens, missing: detectedPreamble.missing }
+    : null;
   const fullRunExtraRefs = collectFullRunExtraRefs(
     skillDir,
     name,
     skillMdPath,
     text,
-    forcedPreamble,
+    detectedPreamble,
     forcedRefs,
     tokensOf,
     billedRoot,
@@ -1472,13 +1588,27 @@ export function exactSendSet(root: string, stateRoot: string = resolveStateRoot(
   const refused: WalkedFile[] = [];
   const frontmatter = new Set<string>();
   const seen = new Set<string>();
-  const rootReal = fs.realpathSync(resolved);
-  const gstackEntry = path.join(resolved, "gstack");
-  const checkout = isGstackCheckout(gstackEntry) ? fs.realpathSync(gstackEntry) : undefined;
-  const render = realDirectory(path.join(stateRoot, "render"));
-  const approved = [rootReal, checkout, render].filter((d): d is string => d !== undefined);
+  const ctx = buildSkillSourceContext(resolved, stateRoot);
+  const { rootReal, checkout, render, devRenderedDir, renderHostDirs } = ctx;
+  const approved = [rootReal, checkout, render, devRenderedDir, ...renderHostDirs].filter((d): d is string => d !== undefined);
+  const preambleAllowedDirs = [
+    ...new Set(
+      [
+        realDirectory(path.join(rootReal, "sections")),
+        realDirectory(path.join(rootReal, "references")),
+        realDirectory(path.join(rootReal, "gstack", "references")),
+        checkout ? realDirectory(path.join(checkout, "sections")) : undefined,
+        checkout ? realDirectory(path.join(checkout, "references")) : undefined,
+        devRenderedDir ? realDirectory(path.join(devRenderedDir, "references")) : undefined,
+        ...renderHostDirs.map((h) => realDirectory(path.join(h, "references"))),
+        ...renderHostDirs.map((h) => realDirectory(path.join(h, "gstack", "references"))),
+      ].filter((d): d is string => d !== undefined),
+    ),
+  ];
   for (const dir of findSkillDirs(resolved)) {
-    frontmatter.add(fs.realpathSync(path.join(dir, "SKILL.md")));
+    const skillMdPath = path.join(dir, "SKILL.md");
+    const skillMdReal = fs.realpathSync(skillMdPath);
+    frontmatter.add(skillMdReal);
     for (const file of walkMdFiles(dir, { billedRoot: resolved, skipNestedSkills: true })) {
       if (seen.has(file.real)) continue;
       seen.add(file.real);
@@ -1487,6 +1617,41 @@ export function exactSendSet(root: string, stateRoot: string = resolveStateRoot(
         continue;
       }
       files.push(file);
+    }
+    let text = "";
+    try { text = fs.readFileSync(skillMdReal, "utf8"); } catch { continue; }
+    const relToRoot = path.relative(resolved, path.resolve(dir)).split(path.sep).join("/");
+    const fm = parseFrontmatter(text);
+    const isRootRouter = relToRoot === "_gstack-command" || (relToRoot === "" && fm.name === "gstack");
+    const preamble = detectForcedPreamble(dir, text, estimateTokensOf, resolved, checkout, skillMdReal, isRootRouter, ctx);
+    const preambleAbs = preamble?.resolvedPath ?? (preamble ? path.resolve(dir, preamble.path) : undefined);
+    if (preambleAbs && bytesOf(preambleAbs) != null) {
+      let real: string;
+      let st: fs.Stats;
+      try {
+        real = fs.realpathSync(preambleAbs);
+        st = fs.statSync(real);
+        if (!st.isFile()) continue;
+      } catch { continue; }
+      if (seen.has(real)) continue;
+      seen.add(real);
+      const walked: WalkedFile = {
+        path: preambleAbs,
+        real,
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+      };
+      const allowed = path.basename(real) === "preamble.md" && (
+        preambleAllowedDirs.some((d) => encloses(d, real))
+        || (path.basename(path.dirname(real)) === "sections" && approved.some((d) => encloses(d, real)))
+      );
+      if (!allowed) {
+        refused.push(walked);
+      } else {
+        files.push(walked);
+      }
     }
   }
   return { files, refused, frontmatter, checkout, render };
@@ -1684,7 +1849,8 @@ export function exactSendSetForMarkdown(
   const frontmatter = new Set<string>();
   const approvedReal = new Set<string>();
   const refusedReal = new Set<string>();
-  const { rootReal, checkout, render, devRenderedDir, renderHostDirs } = buildSkillSourceContext(resolved, stateRoot);
+  const sourceCtx = buildSkillSourceContext(resolved, stateRoot);
+  const { rootReal, checkout, render, devRenderedDir, renderHostDirs } = sourceCtx;
   const globalApproved = [rootReal, checkout, render].filter((d): d is string => d !== undefined);
 
   const considerFile = (
@@ -1782,19 +1948,27 @@ export function exactSendSetForMarkdown(
       if (!encloses(refsRoot, lexicalRef)) continue;
       considerFile(lexicalRef, false, (real) => refAllowedRoots.some((r) => encloses(r, real)));
     }
-    const preamble = detectForcedPreamble(dir, text, estimateTokensOf);
-    if (preamble && !preamble.missing) {
+    const preamble = detectForcedPreamble(dir, text, estimateTokensOf, resolved, checkout, skillMdReal, isRootRouter, sourceCtx);
+    const preambleTarget = preamble?.resolvedPath ?? (preamble ? path.resolve(dir, preamble.path) : undefined);
+    if (preamble && preambleTarget && bytesOf(preambleTarget) != null) {
       const preambleSectionsRoots = [
         ...new Set(
           [
             ...uniqueSourceRoots.map((r) => realDirectory(path.join(r, "sections")) ?? path.join(r, "sections")),
+            ...uniqueSourceRoots.map((r) => realDirectory(path.join(r, "references")) ?? path.join(r, "references")),
             realDirectory(path.join(rootReal, "sections")),
+            realDirectory(path.join(rootReal, "references")),
+            realDirectory(path.join(rootReal, "gstack", "references")),
             checkout ? realDirectory(path.join(checkout, "sections")) : undefined,
+            checkout ? realDirectory(path.join(checkout, "references")) : undefined,
+            devRenderedDir ? realDirectory(path.join(devRenderedDir, "references")) : undefined,
+            ...renderHostDirs.map((h) => realDirectory(path.join(h, "references"))),
+            ...renderHostDirs.map((h) => realDirectory(path.join(h, "gstack", "references"))),
           ].filter((d): d is string => d !== undefined),
         ),
       ];
       considerFile(
-        path.join(dir, preamble.path),
+        preambleTarget,
         false,
         (real) => path.basename(real) === "preamble.md" && preambleSectionsRoots.some((r) => encloses(r, real)),
       );
@@ -1807,8 +1981,8 @@ export function exactSendSetForMarkdown(
         ),
       ];
       const forcedSeeds: { relPosix: string; real: string }[] = [];
-      if (preamble && !preamble.missing) {
-        const preambleReal = tryRealpath(path.join(dir, preamble.path));
+      if (preamble && !preamble.missing && preambleTarget) {
+        const preambleReal = tryRealpath(preambleTarget);
         if (approvedReal.has(preambleReal)) {
           forcedSeeds.push({ relPosix: preamble.path.split(path.sep).join("/"), real: preambleReal });
         }
