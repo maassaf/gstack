@@ -178,3 +178,99 @@ export function foldIntoUnreleased(text: string, fragments: readonly Fragment[])
   while (head.length && !head[head.length - 1]!.trim()) head.pop();
   return [...head, ...(head.length ? [''] : []), '## [Unreleased]', '', ...section, '', ...lines.slice(at)].join('\n');
 }
+
+export interface MalformedBullet { bullet: string; reason: string }
+
+/** Advance past a CommonMark backslash escape or code-span delimiter run, updating openTicks. */
+function stepCodeSpan(text: string, i: number, openTicks: number): { next: number; openTicks: number } | null {
+  if (openTicks === 0 && text[i] === '\\' && i + 1 < text.length) {
+    return { next: i + 2, openTicks: 0 };
+  }
+  if (text[i] === '`') {
+    let run = 0;
+    while (i + run < text.length && text[i + run] === '`') run++;
+    const updated = openTicks === 0 ? run : run === openTicks ? 0 : openTicks;
+    return { next: i + run, openTicks: updated };
+  }
+  return null;
+}
+
+/** True when text leaves an inline Markdown code span unclosed (respecting backslash escapes and matching tick runs). */
+function hasUnclosedCodeSpan(text: string): boolean {
+  let i = 0;
+  let openTicks = 0;
+  while (i < text.length) {
+    const step = stepCodeSpan(text, i, openTicks);
+    if (step) {
+      i = step.next;
+      openTicks = step.openTicks;
+      continue;
+    }
+    i++;
+  }
+  return openTicks !== 0;
+}
+
+/** First sentence of prose, ignoring sentence punctuation inside inline code backticks. */
+export function firstReleaseSentence(text: string): string {
+  let openTicks = 0;
+  for (let i = 0; i < text.length; ) {
+    const step = stepCodeSpan(text, i, openTicks);
+    if (step) {
+      i = step.next;
+      openTicks = step.openTicks;
+      continue;
+    }
+    const c = text[i]!;
+    if (openTicks === 0 && '.!?'.includes(c)) {
+      const rest = text.slice(i + 1);
+      if (/^["')*]*$/.test(rest) || /^["')*]*\s+["'(\[*`]*[A-Z0-9/@`]/.test(rest)) return text.slice(0, i + 1) + (/^["')*]+/.exec(rest)?.[0] ?? '');
+    }
+    i++;
+  }
+  return text;
+}
+
+/**
+ * Extract one plain release-note lead from a changelog entry: uses a leading bold span only when
+ * that bold span is itself a complete sentence (ends in . ! or ?), otherwise takes the first
+ * sentence of the full entry so bold labels like `**Title:** body.` keep their description.
+ */
+export function releaseNoteLead(text: string): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  const bold = /^\*\*(.+?)\*\*/.exec(collapsed);
+  const lead = bold && /[.!?]["')`]*$/.test(bold[1]!.trim()) ? bold[1]! : firstReleaseSentence(collapsed);
+  return lead.replace(/\*\*/g, '').replace(/\s+/g, ' ').replace(/\s+([.,;:!?])/g, '$1').trim().replace(/[,;]+$/, '');
+}
+
+/**
+ * Deterministic guard rejecting empty or half-formed release note bullets (bare dashes,
+ * punctuation-only bullets, colon-ending intro stubs, dangling dashes, or unbalanced markdown).
+ * Returns null when the bullet is well-formed, or a concise reason string when invalid.
+ */
+export function validateReleaseNoteBullet(bullet: string): string | null {
+  const raw = bullet.trim();
+  if (!/^-(?: |$)/.test(raw)) return 'release note bullet must start with "- "';
+  const withoutDash = raw.slice(1).trim();
+  const body = withoutDash.replace(/\s*\((?:#\d+|\[#\d+\]\([^)]+\))\)\s*$/, '').trim();
+  if (!body) return 'empty release note bullet';
+  if (!/[A-Za-z0-9]/.test(body)) return 'release note bullet has no descriptive text';
+  if (body.length < 3) return 'release note bullet is too short';
+  if (body.startsWith(':')) return 'half-formed release note bullet starts with ":"';
+  if (/:$/.test(body)) return 'half-formed release note bullet ends with ":"';
+  if (/(?:^|\s)[—–-]$/.test(body)) return 'half-formed release note bullet ends with a dangling dash';
+  if (body.includes('**')) return 'half-formed release note bullet contains stray "**" markdown';
+  if (hasUnclosedCodeSpan(body)) return 'half-formed release note bullet has an unclosed backtick';
+  return null;
+}
+
+/** Validate every generated release note bullet, returning all failures in order. */
+export function validateReleaseNoteBullets(bullets: readonly string[]): MalformedBullet[] {
+  const bad: MalformedBullet[] = [];
+  for (const bullet of bullets) {
+    const reason = validateReleaseNoteBullet(bullet);
+    if (reason) bad.push({ bullet, reason });
+  }
+  return bad;
+}
