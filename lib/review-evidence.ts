@@ -8,6 +8,7 @@ import { recordFinishProof } from './review-finish-proof';
 import { validateShipRow } from './review-eligibility';
 import { isWellFormedBareLedgerId, parsePassQualifiedLedgerId } from './review-ledger-id';
 import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
+import { isAuthoritativeForChannel, isLabOriginatedRecord, isLabSession, PROVENANCE_SPOOF_KEYS, stampToolProvenance } from './lab-provenance';
 import { thisRunOwner } from './ship-run-record';
 
 export { isVerifiedOutsideDeferred, prOutsideDiffChecker };
@@ -152,7 +153,7 @@ export function checkSharedLibsReuse(finding: unknown, token: string, env = proc
   try {
     const start = JSON.parse(readFileSync(join(env.GSTACK_REVIEW_DIR, '.review-starts', `${token}.json`), 'utf8'));
     result.review_start = start;
-    if (start.skill !== 'review' || start.repo !== env.GSTACK_REVIEW_REPO ||
+    if (!isAuthoritativeForChannel(start, env) || start.skill !== 'review' || start.repo !== env.GSTACK_REVIEW_REPO ||
         start.branch !== env.GSTACK_REVIEW_BRANCH || start.wtree !== env.GSTACK_STAMP_WTREE) return result;
     const snapshot = {
       wtree: start.wtree, branch_id: sha256(start.branch),
@@ -163,7 +164,7 @@ export function checkSharedLibsReuse(finding: unknown, token: string, env = proc
     for (const row of rows.reverse()) {
       let prior;
       try { prior = JSON.parse(row); } catch { continue; }
-      if (!record(prior) || prior.shared_libs_coverage_version !== SHARED_LIBS_COVERAGE_VERSION ||
+      if (!record(prior) || !isAuthoritativeForChannel(prior, env) || prior.shared_libs_coverage_version !== SHARED_LIBS_COVERAGE_VERSION ||
           !Array.isArray(prior.findings)) continue;
       if (prior.findings.some(value => canReuseSharedLibsAdvisory(value, finding, prior, snapshot))) {
         result.reusable = true;
@@ -189,7 +190,7 @@ function fixRangeBase(skill: string, env: NodeJS.ProcessEnv): string {
   let rows: Record<string, any>[] = [];
   try {
     rows = readFileSync(env.GSTACK_REVIEW_LOG!, 'utf8').split('\n').filter(Boolean).flatMap(line => {
-      try { const row = JSON.parse(line); return record(row) ? [row] : []; } catch { return []; }
+      try { const row = JSON.parse(line); return record(row) && isAuthoritativeForChannel(row, env) ? [row] : []; } catch { return []; }
     });
   } catch {}
   const at = rows.findLastIndex(row => sameReviewSkill(row.skill, skill));
@@ -220,6 +221,7 @@ export function captureReviewStart(skill: string, env = process.env, fixRange = 
     skill, repo: env.GSTACK_REVIEW_REPO, branch: env.GSTACK_REVIEW_BRANCH,
     wtree: env.GSTACK_STAMP_WTREE, started_at: new Date().toISOString(), ...(o => (o ? { owner: o } : {}))(thisRunOwner()),
     ...(fixBase ? { scope: 'fix-range', fix_base: fixBase } : {}),
+    ...stampToolProvenance(env),
   }), { mode: 0o600, flag: 'wx' });
   return fixBase ? `${token}\nFIX_BASE=${fixBase}` : token;
 }
@@ -349,6 +351,8 @@ export function bindReview(rec: Record<string, any>, token: string, env = proces
       rec.findings.every(f => record(f) && typeof f.action === 'string' && !isOpenByAction(f))) {
     Object.assign(rec, { status: 'clean', issues_found: 0, critical: 0, informational: 0 });
   }
+  for (const key of PROVENANCE_SPOOF_KEYS) delete rec[key];
+  Object.assign(rec, stampToolProvenance(env));
   if (!DIFF_REVIEWS.has(rec.skill)) {
     if (env.GSTACK_STAMP_WTREE) rec.wtree = env.GSTACK_STAMP_WTREE;
     return rec;
@@ -359,10 +363,15 @@ export function bindReview(rec: Record<string, any>, token: string, env = proces
     const file = join(env.GSTACK_REVIEW_DIR!, '.review-starts', `${token}.json`);
     try {
       const saved = readFileSync(file, 'utf8');
-      unlinkSync(file);
       const parsed = JSON.parse(saved);
-      if (sameReviewSkill(parsed.skill, rec.skill) && parsed.repo === env.GSTACK_REVIEW_REPO &&
-          parsed.branch === env.GSTACK_REVIEW_BRANCH && parsed.wtree) start = parsed;
+      if (isLabOriginatedRecord(parsed) !== isLabSession(env)) {
+        // Cross-channel start token: never bind a lab start into stable or unlink a stable start during lab.
+        console.error(`gstack-review-log: refusing cross-channel review start token ${token}`);
+      } else {
+        unlinkSync(file);
+        if (sameReviewSkill(parsed.skill, rec.skill) && parsed.repo === env.GSTACK_REVIEW_REPO &&
+            parsed.branch === env.GSTACK_REVIEW_BRANCH && parsed.wtree) start = parsed;
+      }
     } catch (error: any) {
       if (error.code !== 'ENOENT') console.error(`gstack-review-log: cannot consume review start: ${error.message}`);
     }
@@ -496,7 +505,7 @@ export function withCollectedFindings(rows: Record<string, any>[]): void {
   }
   for (const rec of rows) {
     if (!isEdgeCaseAuditSkill(rec.skill) || rec.status === 'clean' || !listsNone(rec)) continue;
-    const pass = rows.findLast(r => r.skill === 'review' && r.via === rec.via && r.pass === rec.pass && same(r.commit_full, rec.commit_full) &&
+    const pass = rows.findLast(r => r.skill === 'review' && r.via === rec.via && r.pass === rec.pass && isLabOriginatedRecord(r) === isLabOriginatedRecord(rec) && same(r.commit_full, rec.commit_full) &&
       same(r.review_binding?.end_wtree, rec.review_binding?.end_wtree));
     if (pass && !listsNone(pass)) {
       rec.findings = structuredClone(pass.findings);
@@ -546,9 +555,13 @@ export function rulingGap(
  */
 export function reviewFreshness(rec: Record<string, any>, currentWtree: string, ruled: ReadonlySet<string> = new Set(), gated: ReadonlySet<string> = new Set(),
   baseMerged?: (rec: Record<string, any>, reviewedWtree: string) => { ok: true; note: string } | { ok: false; why: string },
-  hasEmptyPrDiff?: (path: string) => boolean): { status: string; reason: string } | undefined {
+  hasEmptyPrDiff?: (path: string) => boolean,
+  env: Record<string, string | undefined> = process.env): { status: string; reason: string } | undefined {
   if (!DIFF_REVIEWS.has(rec.skill)) return;
   if (rec.skill === 'ship') return { status: 'UNVERIFIED', reason: 'ship telemetry is not a review pass' };
+  if (!isAuthoritativeForChannel(rec, env)) {
+    return { status: 'UNVERIFIED', reason: 'lab-originated review pass cannot certify a stable checkout; run a stable review pass' };
+  }
   const binding = rec.review_binding;
   if (binding?.state === 'changed') {
     const short = (w: unknown) => typeof w === 'string' ? w.slice(0, 12) : 'unknown';

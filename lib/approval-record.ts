@@ -37,6 +37,7 @@ import { slugFromEnvironment } from './bin-context';
 import { firstTitle } from './markdown-sections';
 import { scan, type Finding } from './redact-engine';
 import type { ResultCodeName } from './result-codes';
+import { isLabOriginatedRecord, isLabSession, stampToolProvenance, type ToolChannel } from './lab-provenance';
 import { resolveStateRoot } from './state-root';
 import { isSecurityFinding, REDACTED_FINDING, REDACTED_REASON, REDACTED_WORDS } from './security-findings';
 
@@ -51,6 +52,9 @@ export interface ApprovalRow {
   words_by?: string;
   /** Set by gstack-approvals gate only: lib/gate-dispositions.ts's checksum over the row's canonical fields (catches an edit; not authentication). */
   digest?: string;
+  tool_channel?: ToolChannel;
+  lab_name?: string;
+  tool_sha?: string;
 }
 export type MirrorSource = 'GSTACK_APPROVALS_DIR' | 'captain drive' | 'project-user drive';
 /** `mirror` is written and read; `read_also` are the other mirror roots' copies, read so a row mirrored under an earlier rule stays visible. */
@@ -183,7 +187,11 @@ export function readRecord(loc: StoreLocation): ReadResult {
   const local = readRows(loc.file);
   const mirrored = readRows(loc.mirror);
   const byId = new Map<string, ApprovalRow>();
-  for (const r of [...(loc.read_also ?? []).flatMap(readRows), ...mirrored, ...local]) byId.set(r.id, r);
+  for (const r of [...(loc.read_also ?? []).flatMap(readRows), ...mirrored, ...local]) {
+    const prev = byId.get(r.id);
+    if (prev && !isLabOriginatedRecord(prev) && isLabOriginatedRecord(r)) continue;
+    byId.set(r.id, r);
+  }
   const rows = [...byId.values()].sort((a, b) => a.recorded_at.localeCompare(b.recorded_at));
   const known = fs.existsSync(loc.file) || (loc.mirror !== undefined && fs.existsSync(loc.mirror));
   const state = rows.length ? 'present' : known || !loc.ephemeral || loc.mirror ? 'empty' : 'unavailable';
@@ -226,7 +234,7 @@ const GRANT_STOP_ROW = /^\| .* \| (review_round_grant [0-9a-f]{40} pr=[1-9]\d* k
  * a finding of those two rules that starts inside that stamp part of the id, at that offset, is skipped. Anything else
  * in the field, the rest of the directory name included, and the same id typed anywhere else, is scanned as usual.
  */
-export function buildRow(input: NewRow, branch: string, now = new Date(), runId?: { id: string; at: Partial<Record<'ask' | 'source', number>> }): ApprovalRow | RecordError {
+export function buildRow(input: NewRow, branch: string, now = new Date(), runId?: { id: string; at: Partial<Record<'ask' | 'source', number>> }, env: Env = process.env): ApprovalRow | RecordError {
   const fields = { ask: input.ask, words: input.words, by: input.by, scope: input.scope, pending: input.pending ?? 'none', source: input.source ?? 'manual' };
   for (const [k, v] of Object.entries(fields)) {
     if (typeof v !== 'string' || !v.trim()) return { code: 'APPROVAL_RECORD_INVALID', message: `--${k} is required` };
@@ -248,17 +256,37 @@ export function buildRow(input: NewRow, branch: string, now = new Date(), runId?
     const hits = s.findings.filter(f => (f.severity === 'HIGH' || f.severity === 'MEDIUM') && !inRunId(f) && !inStopRun(f));
     if (s.oversize || hits.length) return { code: 'APPROVAL_RECORD_SECRET', message: `field ${k}: ${s.oversize ? 'oversize input' : [...new Set(hits.map(f => f.id))].join(', ')}` };
   }
-  const id = 'a-' + createHash('sha256').update([fields.source, date, fields.ask, fields.words, fields.by].join('\u0000')).digest('hex').slice(0, 12);
-  return { schema_version: 1, id, date, ask: fields.ask.trim(), words: fields.words.trim(), by: fields.by.trim(), scope: fields.scope.trim(), pending: fields.pending.trim(), outcome, source: fields.source, branch, recorded_at: now.toISOString() };
+  const prov = stampToolProvenance(env);
+  const idParts = prov.tool_channel === 'lab'
+    ? ['lab', fields.source, date, fields.ask, fields.words, fields.by]
+    : [fields.source, date, fields.ask, fields.words, fields.by];
+  const id = 'a-' + createHash('sha256').update(idParts.join('\u0000')).digest('hex').slice(0, 12);
+  return { schema_version: 1, id, date, ask: fields.ask.trim(), words: fields.words.trim(), by: fields.by.trim(), scope: fields.scope.trim(), pending: fields.pending.trim(), outcome, source: fields.source, branch, recorded_at: now.toISOString(), ...prov };
+}
+
+function readNonV1Lines(file: string | undefined): string[] {
+  if (!file || !fs.existsSync(file)) return [];
+  const kept: string[] = [];
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const r = JSON.parse(trimmed);
+      if (r && typeof r === 'object' && !Array.isArray(r) && typeof r.schema_version === 'number' && r.schema_version !== 1) kept.push(trimmed);
+    } catch { /* torn lines are skipped */ }
+  }
+  return kept;
 }
 
 function writeMirror(loc: StoreLocation, rows: ApprovalRow[]): RecordError | undefined {
   if (loc.mirror_refused) return { code: 'APPROVAL_RECORD_WRITE_FAILED', message: loc.mirror_refused };
   if (!loc.mirror) return undefined;
   try {
+    const extra = [...new Set(readNonV1Lines(loc.mirror))];
+    const lines = [...rows.map(r => JSON.stringify(r)), ...extra];
     fs.mkdirSync(path.dirname(loc.mirror), { recursive: true, mode: 0o700 });
     const tmp = `${loc.mirror}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, rows.map(r => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : ''), { mode: 0o600 });
+    fs.writeFileSync(tmp, lines.join('\n') + (lines.length ? '\n' : ''), { mode: 0o600 });
     fs.renameSync(tmp, loc.mirror);
     return undefined;
   } catch (e: any) { return { code: 'APPROVAL_RECORD_WRITE_FAILED', message: `mirror ${loc.mirror}: ${e.code ?? e.message} (the local row is kept)` }; }
@@ -267,9 +295,11 @@ function writeMirror(loc: StoreLocation, rows: ApprovalRow[]): RecordError | und
 export interface AppendResult { added: ApprovalRow[]; skipped: number; mirrorError?: RecordError }
 
 /** Append rows not already present (by id) as single-line appends, then mirror the merged record. */
-export function appendRows(loc: StoreLocation, rows: ApprovalRow[]): AppendResult | RecordError {
-  const have = new Set(readRecord(loc).rows.map(r => r.id));
-  const fresh = rows.filter(r => !have.has(r.id));
+export function appendRows(loc: StoreLocation, rows: ApprovalRow[], env: Env = process.env): AppendResult | RecordError {
+  const inLab = isLabSession(env);
+  const have = new Set(readRecord(loc).rows.filter(r => inLab || !isLabOriginatedRecord(r)).map(r => r.id));
+  const labProv = inLab ? stampToolProvenance(env) : null;
+  const fresh = rows.filter(r => !have.has(r.id)).map(r => (labProv ? { ...r, ...labProv } : r));
   try {
     fs.mkdirSync(path.dirname(loc.file), { recursive: true, mode: 0o700 });
     for (const r of fresh) fs.appendFileSync(loc.file, JSON.stringify(r) + '\n', { encoding: 'utf8', mode: 0o600 });
@@ -282,9 +312,11 @@ export function appendRows(loc: StoreLocation, rows: ApprovalRow[]): AppendResul
 export function syncRecord(loc: StoreLocation): { rows: number; error?: RecordError } {
   const { rows } = readRecord(loc);
   try {
+    const extra = [...new Set(readNonV1Lines(loc.file))];
+    const lines = [...rows.map(r => JSON.stringify(r)), ...extra];
     fs.mkdirSync(path.dirname(loc.file), { recursive: true, mode: 0o700 });
     const tmp = `${loc.file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, rows.map(r => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : ''), { mode: 0o600 });
+    fs.writeFileSync(tmp, lines.join('\n') + (lines.length ? '\n' : ''), { mode: 0o600 });
     fs.renameSync(tmp, loc.file);
   } catch (e: any) { return { rows: rows.length, error: { code: 'APPROVAL_RECORD_WRITE_FAILED', message: `${loc.file}: ${e.code ?? e.message}` } }; }
   const error = writeMirror(loc, rows);

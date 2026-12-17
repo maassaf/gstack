@@ -14,6 +14,7 @@ import type { Env } from './approval-record';
 import { ghSpawnSync } from './gh-poll';
 import { detectGitHost, parseRemoteUrl } from './git-host';
 import { isOpenFinding } from './headless-artifacts';
+import { guardBranchLedgerWrite, isAuthoritativeForChannel, isLabOriginatedRecord } from './lab-provenance';
 import { resolveAuthoritativeRowFindings } from './review-convergence-approvals';
 import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
 import { isAttemptScopedStopReason, isHardPermanentStopLock, isPermanentConvergenceStop, isTransientOrReversibleStop } from './review-convergence-types';
@@ -159,7 +160,14 @@ export function readLedgerFileJson<T extends { v: 1; branch: string; slug: strin
   } as unknown as T;
 }
 
-export function writeLedgerFileJson(file: string, ledger: { updated_at: string }): void {
+export function writeLedgerFileJson<
+  T extends { updated_at: string; v?: unknown; rounds?: unknown[]; stops?: unknown[]; external_prior_stop_locked?: unknown },
+>(
+  file: string,
+  ledger: T,
+  env: Env = process.env,
+): void {
+  guardBranchLedgerWrite(file, ledger, env);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   ledger.updated_at = new Date().toISOString();
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -341,7 +349,7 @@ export function readShipReviewRows(
       const bindingState = typeof r.review_binding?.state === 'string' ? r.review_binding.state.trim().toLowerCase() : '';
       const movedCommit = bindingState === 'changed' && !!startWtree && !!commitTree && startWtree !== commitTree;
       const incompleteOrStopped = rawStatus0 === 'stopped' || r.completed === false;
-      const key = JSON.stringify([r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
+      const key = JSON.stringify([r.pass ?? null, commit, startWtree, r.status_source ?? null, r.findings_file ?? null, r.findings_sha256 ?? null, rawStatus0, isLabOriginatedRecord(r), typeof r.findings === 'number' ? r.findings : (Array.isArray(r.findings) ? r.findings : []).map((f: any) => (f && typeof f === 'object' ? (findingId(f) || JSON.stringify(f)) : '')).sort()]);
       if (!isShipVia) {
         const matchesDispatched = Boolean(opts.dispatchedCommits?.has(commit) || opts.dispatchedCommits?.has(commit.slice(0, 7)) || (!!tree && opts.dispatchedTrees?.has(tree)) || (!!startWtree && opts.dispatchedTrees?.has(startWtree)));
         if (matchesDispatched || r.via === null || (!hasDispatched && typeof r.findings === 'number' && r.findings > 0)) {
@@ -349,10 +357,11 @@ export function readShipReviewRows(
         }
         continue;
       }
-      shipReviewCommits.add(commit);
-      shipReviewCommits.add(commit.slice(0, 7));
-      if (commitTree || tree) shipReviewTrees.add(commitTree || tree);
-      if (startWtree) shipReviewTrees.add(startWtree);
+      const chanPrefix = isLabOriginatedRecord(r) ? 'lab:' : 'stable:';
+      shipReviewCommits.add(chanPrefix + commit);
+      shipReviewCommits.add(chanPrefix + commit.slice(0, 7));
+      if (commitTree || tree) shipReviewTrees.add(chanPrefix + (commitTree || tree));
+      if (startWtree) shipReviewTrees.add(chanPrefix + startWtree);
       if (deduped.has(key)) {
         deduped.delete(key);
         coveringReviews.delete(key);
@@ -377,7 +386,8 @@ export function readShipReviewRows(
     }
   }
   for (const cand of legacyReviewCandidates) {
-    if (shipReviewCommits.has(cand.commit) || shipReviewCommits.has(cand.commit.slice(0, 7)) || (cand.tree && shipReviewTrees.has(cand.tree)) || (cand.startWtree && shipReviewTrees.has(cand.startWtree))) continue;
+    const chanPrefix = isLabOriginatedRecord(cand.row) ? 'lab:' : 'stable:';
+    if (shipReviewCommits.has(chanPrefix + cand.commit) || shipReviewCommits.has(chanPrefix + cand.commit.slice(0, 7)) || (cand.tree && shipReviewTrees.has(chanPrefix + cand.tree)) || (cand.startWtree && shipReviewTrees.has(chanPrefix + cand.startWtree))) continue;
     if (deduped.has(cand.key)) { deduped.delete(cand.key); coveringReviews.delete(cand.key); }
     deduped.set(cand.key, { idx: cand.idx, row: cand.row });
     if (!cand.incompleteOrStopped && !cand.movedCommit) {
@@ -391,10 +401,11 @@ export function readShipReviewRows(
   const mergedVoiceAnonBlocking = new Set<string>();
   const voiceGroups = new Map<string, Record<string, any>[]>();
   for (const v of voiceRows) {
+    const sameChan = (c: CoveringReviewEntry) => isLabOriginatedRecord(deduped.get(c.key)?.row) === isLabOriginatedRecord(v.row);
     const cov = (v.pass !== undefined
-      ? coveringList.findLast(c => c.pass === v.pass && reviewCoversVoice(c, v))
+      ? coveringList.findLast(c => c.pass === v.pass && sameChan(c) && reviewCoversVoice(c, v))
       : undefined)
-      ?? coveringList.findLast(c => reviewCoversVoice(c, v));
+      ?? coveringList.findLast(c => sameChan(c) && reviewCoversVoice(c, v));
     if (cov) {
       const rawCov = deduped.get(cov.key)?.row;
       const covEff = rawCov ? resolveRowFindingsIfDerived(rawCov, findingsCtx).row : undefined;
@@ -417,7 +428,7 @@ export function readShipReviewRows(
       continue;
     }
     if (!v.standaloneEligible) continue;
-    const baseKey = v.tree || v.commit.slice(0, 12);
+    const baseKey = `${isLabOriginatedRecord(v.row) ? 'lab' : 'stable'}:${v.tree || v.commit.slice(0, 12)}`;
     let gKey = baseKey;
     const existingGroup = voiceGroups.get(baseKey);
     if (existingGroup && v.pass !== undefined) {
@@ -476,6 +487,7 @@ export function hasVoiceRowAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   afterMs?: number,
+  env: Env = process.env,
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
@@ -484,7 +496,7 @@ export function hasVoiceRowAt(
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     if (afterMs !== undefined && Number.isFinite(afterMs)) {
       const rowMs = Date.parse(String(r.timestamp ?? r.review_binding?.started_at ?? ''));
       if (Number.isFinite(rowMs) && rowMs < afterMs) continue;
@@ -502,6 +514,7 @@ export function readVoiceOpenBlockersAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   findingsCtx?: { stateRoot: string; cwd: string; base?: string },
+  env: Env = process.env,
 ): string[] {
   if (!fs.existsSync(reviewLogPath)) return [];
   let text = '';
@@ -512,7 +525,7 @@ export function readVoiceOpenBlockersAt(
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
@@ -529,6 +542,7 @@ export function hasUnlocatedVoiceBlockerAt(
   rev: { head: string; tree: string },
   resolveCommitFn: (commit: string) => { head: string; tree: string },
   findingsCtx?: { stateRoot: string; cwd: string; base?: string },
+  env: Env = process.env,
 ): boolean {
   if (!fs.existsSync(reviewLogPath)) return false;
   let text = '';
@@ -538,7 +552,7 @@ export function hasUnlocatedVoiceBlockerAt(
     if (!line.trim()) continue;
     let r: Record<string, any>;
     try { r = JSON.parse(line); } catch { continue; }
-    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? ''))) continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.via !== 'ship' || !VOICE_START_SKILLS.has(String(r.skill ?? '')) || !isAuthoritativeForChannel(r, env)) continue;
     const rawCommit = typeof r.commit_full === 'string' && SHA40_RE.test(r.commit_full) ? r.commit_full : String(r.commit ?? '');
     if (!rawCommit) continue;
     const { head, tree } = resolveCommitFn(rawCommit);
@@ -670,8 +684,9 @@ export function isSupersededCapRefusal(
   state: {
     rounds: number;
     cap: number;
-    records: readonly { source: string; voices_only?: true; read_only?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string }[];
+    records: readonly { source: string; voices_only?: true; read_only?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string; tool_channel?: 'stable' | 'lab' }[];
   },
+  env: Env = process.env,
 ): boolean {
   if (stop.source !== 'cap-refusal') return false;
   if (isPermanentConvergenceStop(stop)) return false;
@@ -683,6 +698,7 @@ export function isSupersededCapRefusal(
   if (!Number.isFinite(stopMs)) return false;
   return state.records.some(r => {
     if (r.source !== 'dispatch' || r.voices_only) return false;
+    if (!isAuthoritativeForChannel(r, env)) return false;
     if (r.head !== rev.head || r.tree !== rev.tree) return false;
     const mustBeCompleted = Boolean(r.read_only) || isReversibleOrAttempt;
     if (mustBeCompleted && (!r.completed_at || (r.status !== 'clean' && r.status !== 'issues_found'))) return false;
@@ -760,6 +776,7 @@ export function readUnconsumedStarts(
     const full = path.join(startsDir, name);
     try {
       const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as Record<string, unknown>;
+      if (!isAuthoritativeForChannel(parsed, env)) continue;
       const skill = typeof parsed.skill === 'string' ? parsed.skill : '';
       const branch = typeof parsed.branch === 'string' ? parsed.branch : '';
       const repo = typeof parsed.repo === 'string' && parsed.repo ? parsed.repo : undefined;

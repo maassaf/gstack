@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { spawnSync } from './spawn-sync';
 import { createHash } from 'node:crypto';
 import { locate, readRecord } from './approval-record';
+import { isAuthoritativeForChannel } from './lab-provenance';
 import { defaultBaseBranch } from './default-base';
 import { readJsonl } from './headless-artifacts';
 import { promptHash } from './review-brief-check';
@@ -306,7 +307,8 @@ function dedupePassRows(rows: Row[]): Row[] {
 }
 
 export function evaluateReviewRun(input: RunInput) {
-  const { summary, rows } = input;
+  const { summary } = input;
+  const rows = input.rows.filter(r => isAuthoritativeForChannel(r));
   const loopRows = rows.filter(r => r.skill === 'review' || r.skill === 'review-fix-check' || r.skill === 'adversarial-review');
   const passes = dedupePassRows(rows);
   const problem = loopRows.map(r => scalarProblem(r)).find(Boolean) ?? hardProblem(summary);
@@ -506,7 +508,7 @@ function unruledOpenCount(root: string, openList: unknown[], base = 'main'): num
   let ruled: ReturnType<typeof ruledNotes> = [];
   try {
     const loc = locate({ cwd: root, env: process.env });
-    if ('file' in loc) ruled = ruledNotes(readRecord(loc).rows);
+    if ('file' in loc) ruled = ruledNotes(readRecord(loc).rows.filter(r => isAuthoritativeForChannel(r, process.env)));
   } catch { /* fail closed: treat rulings as empty */ }
   const head = git(root, ['rev-parse', 'HEAD']);
   const onHead = (ruledHead: string) => !!ruledHead && spawnSync('git', ['merge-base', '--is-ancestor', ruledHead, head || 'HEAD'], { cwd: root, timeout: 30_000 }).status === 0;
@@ -580,7 +582,7 @@ function hasShipRowsSince(root: string, since: string): boolean {
     if (!line.trim() || line === 'NO_REVIEWS') continue;
     try {
       const r = JSON.parse(line);
-      if (r?.via === 'ship' && rowTime(r) >= sinceMs) return true;
+      if (r?.via === 'ship' && isAuthoritativeForChannel(r) && rowTime(r) >= sinceMs) return true;
     } catch { /* ignore malformed row */ }
   }
   return false;

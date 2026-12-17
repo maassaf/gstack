@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawnSync } from "./spawn-sync";
 import { evaluateConvergence } from "./review-convergence";
+import { isAuthoritativeForChannel } from "./lab-provenance";
 import { isReceiptStopPermanentWithLedger, isStopPermanentWithLedger } from "./review-convergence-voices";
 import { deriveAuthoritativeConvergenceInput, isPersistedRollbackActive, validatePersistedConvergenceState } from "./review-convergence-log";
 import {
@@ -256,13 +257,15 @@ export function hasAuthoritativePriorStopLock(
   stops: readonly ShadowBranchStop[],
   prBody?: string,
   isSupersededStop?: (s: ShadowBranchStop) => boolean,
+  env: Env = process.env,
 ): boolean {
   if (ledger.external_prior_stop_locked === true) return true;
-  const allStops = ledger.stops.length > 0 ? ledger.stops : stops;
+  const allStops = (ledger.stops.length > 0 ? ledger.stops : stops).filter((s) => isAuthoritativeForChannel(s, env));
+  const authRounds = ledger.rounds.filter((r) => isAuthoritativeForChannel(r, env));
   const activeStop = (s: ShadowBranchStop): boolean =>
-    isStopPermanentWithLedger(s, allStops, ledger.rounds) && !(s.source === "cap-refusal" && isSupersededStop?.(s));
+    isAuthoritativeForChannel(s, env) && isStopPermanentWithLedger(s, allStops, authRounds) && !(s.source === "cap-refusal" && isSupersededStop?.(s));
   if (stops.some(activeStop) || ledger.stops.some(activeStop)) return true;
-  if (prBody && receiptRuns(prBody).some((r) => isReceiptStopPermanentWithLedger(r, allStops, ledger.rounds))) return true;
+  if (prBody && receiptRuns(prBody).some((r) => isReceiptStopPermanentWithLedger(r, allStops, authRounds))) return true;
   return false;
 }
 
@@ -319,7 +322,7 @@ export function evaluateLiveConvergenceGate(
     };
   }
 
-  const priorStopLocked = hasAuthoritativePriorStopLock(ledger, summary.stops, args.prBody, args.isSupersededStop);
+  const priorStopLocked = hasAuthoritativePriorStopLock(ledger, summary.stops, args.prBody, args.isSupersededStop, env);
   if (priorStopLocked) {
     return {
       allowed: false,
@@ -416,11 +419,12 @@ function checkActiveConvergenceCeilings(
     return `cumulative objective cost ($${totalCost.toFixed(2)}) reached ceiling ($${maxCost.toFixed(2)}); halting active convergence round`;
   }
   const liveWall = elapsedPolicy.enforceRawWallClock && d?.startedMs !== null && d?.startedMs !== undefined ? Math.max(0, Math.round((nowMs - d.startedMs) / 1000)) : 0;
-  const earliestRec = summary.records.reduce((min, r) => {
+  const authRecords = summary.records.filter((r) => isAuthoritativeForChannel(r, env));
+  const earliestRec = authRecords.reduce((min, r) => {
     const ms = Date.parse(r.started_at);
     return Number.isFinite(ms) && ms < min ? ms : min;
   }, nowMs);
-  const recWall = elapsedPolicy.enforceRawWallClock ? Math.max(0, Math.round((nowMs - earliestRec) / 1000)) : computeActiveReviewSeconds(summary.records, nowMs);
+  const recWall = elapsedPolicy.enforceRawWallClock ? Math.max(0, Math.round((nowMs - earliestRec) / 1000)) : computeActiveReviewSeconds(authRecords, nowMs);
   const totalWall = Math.max(liveWall, (d?.predWall ?? 0) + Math.max(d?.curWall ?? 0, recWall));
   if (totalWall >= maxHours * 3600) {
     return `cumulative objective elapsed time (${totalWall}s) reached ceiling (${maxHours}h); halting active convergence round`;
@@ -449,7 +453,7 @@ export function checkActiveConvergenceGuard(
       reason: "prior PR stop lock prohibits continuing active convergence round (stop_retroactive_unlock_forbidden)",
     };
   }
-  if (args.ledger && hasAuthoritativePriorStopLock(args.ledger, args.summary.stops, args.prBody, args.isSupersededStop)) {
+  if (args.ledger && hasAuthoritativePriorStopLock(args.ledger, args.summary.stops, args.prBody, args.isSupersededStop, env)) {
     return {
       allowed: false,
       reason: "prior local/PR stop lock prohibits continuing active convergence round (stop_retroactive_unlock_forbidden)",
