@@ -7,6 +7,7 @@ import { defaultBaseBranch } from './default-base';
 import { readJsonl } from './headless-artifacts';
 import { promptHash } from './review-brief-check';
 import { rank, readLedger, verify } from './review-ledger';
+import { CLOSED_DERIVED_DISPOSITIONS, collapseVerifiedCleanPassRows } from './review-pass-dedupe';
 import { REVIEW_SCOPE_POLICIES, rowTime, type ReviewLoopSummary } from './review-scope';
 import { isWorkdirClean } from './review-stages-validate';
 import { clearByReview, clearByTrailer, type OpenBlocker } from './review-trailer-clearing';
@@ -71,6 +72,18 @@ export function validateShipRow(row: Row, derivedFindings?: readonly Row[]): voi
   if (row.skill === 'review' || row.skill === 'review-fix-check' || row.skill === 'adversarial-review') {
     const problem = scalarProblem(row, derivedFindings);
     if (problem) throw new Error(problem);
+    if (row.status_source !== 'derived' && Array.isArray(row.findings)) {
+      for (const f of row.findings) {
+        if (!f || typeof f !== 'object' || Array.isArray(f)) continue;
+        if (f.gate !== undefined || f.gate_id !== undefined) continue;
+        if (f.disposition === undefined || f.disposition === null) continue;
+        const disp = typeof f.disposition === 'string' ? f.disposition.trim().toLowerCase() : '';
+        const act = typeof f.action === 'string' ? f.action.trim().toLowerCase() : '';
+        if (!disp || (!CLOSED_DERIVED_DISPOSITIONS.has(disp) && act !== 'open')) {
+          throw new Error(`REVIEW_STATUS_MISMATCH: inline finding carries non-closed or malformed disposition ${JSON.stringify(f.disposition)} beside action ${JSON.stringify(f.action ?? null)}`);
+        }
+      }
+    }
   }
   const badMeta = row.completed === false
     ? ((row.pass !== undefined && row.pass !== null && !positive(row.pass)) || (row.review_scope !== undefined && row.review_scope !== null && !validScope(row.review_scope)))
@@ -302,7 +315,7 @@ function dedupePassRows(rows: Row[]): Row[] {
     if (byKey.has(key)) byKey.delete(key);
     byKey.set(key, r);
   });
-  return [...byKey.values()];
+  return collapseVerifiedCleanPassRows([...byKey.values()]);
 }
 
 export function evaluateReviewRun(input: RunInput) {
