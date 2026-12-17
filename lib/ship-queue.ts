@@ -32,6 +32,7 @@ import { mirrorGap, pregateMirrorPath, readPregateFile, verifyPregate, PREGATE_O
 import { exceptionConsumerProblem, flakyExceptionLines } from './pregate/flaky-exception';
 import { ensureTmpExcluded, restamp, versionAtRef } from './restamp';
 import type { ResultCodeName } from './result-codes';
+import { partitionAdvisoryChecks, type AdvisoryCheck } from './ci-advisory';
 import { extractReceipt, readyTailLines } from './ship-receipt';
 import { bindShippedReceipt } from './ship-receipt-depth';
 import { isUnavailable, loadPolicyFromBase, type LoadedPolicy } from './ship-policy';
@@ -209,7 +210,13 @@ export function joblessRuns(latestSuites: Set<string>, judged: Array<Record<stri
   const order = (w: Record<string, unknown>) => [Date.parse(String(w.created_at ?? '')) || 0, Number(w.id) || 0] as const;
   const newer = (a: Record<string, unknown>, b: Record<string, unknown>) => order(a)[0] > order(b)[0] || (order(a)[0] === order(b)[0] && order(a)[1] > order(b)[1]);
   const started = (w: Record<string, unknown>) => latestSuites.has(String(w.check_suite_id ?? ''));
-  const replaces = (o: Record<string, unknown>, w: Record<string, unknown>) => o !== w && workflow(o) === workflow(w) && newer(o, w) && (started(o) || (o.status === 'completed' && o.conclusion !== 'cancelled'));
+  const ev = (w: Record<string, unknown>) => String(w.event ?? '').trim().toLowerCase();
+  const crossEventBlocked = (o: Record<string, unknown>, w: Record<string, unknown>) => {
+    const oEv = ev(o);
+    const wEv = ev(w);
+    return (oEv === 'pull_request' && (wEv === 'workflow_dispatch' || !wEv)) || (wEv === 'workflow_dispatch' && (!oEv || oEv === 'pull_request'));
+  };
+  const replaces = (o: Record<string, unknown>, w: Record<string, unknown>) => o !== w && workflow(o) === workflow(w) && !crossEventBlocked(o, w) && newer(o, w) && (started(o) || (o.status === 'completed' && o.conclusion !== 'cancelled'));
   return workflowRuns
     .filter(w => w.status === 'completed' && !['success', 'skipped', 'neutral', 'cancelled'].includes(String(w.conclusion)) && !started(w) && !failedSuites.has(String(w.check_suite_id ?? '')))
     .filter(w => !workflow(w) || !workflowRuns.some(o => replaces(o, w)))
@@ -224,23 +231,42 @@ export function joblessRuns(latestSuites: Set<string>, judged: Array<Record<stri
  * judged by that list alone, so a rerun whose matrix dropped a failed job retires it; a suite only filter=all names (its
  * latest attempt had no jobs) is judged by its earlier attempts. latestRunPerName then picks the newest run per name.
  */
-export function ciAtHead(ctx: QueueContext, sha: string): { line: string; green: boolean; none: boolean; checks: Array<{ name: string; status: string; conclusion: string | null }>; contexts: Array<{ name: string; state: string }>; superseded: string[] } {
+export function ciAtHead(ctx: QueueContext, sha: string): { line: string; green: boolean; none: boolean; checks: Array<{ name: string; status: string; conclusion: string | null }>; advisory: AdvisoryCheck[]; contexts: Array<{ name: string; state: string }>; superseded: string[] } {
   const at = sha.slice(0, 12);
   const latest = readAllPages(ctx, `repos/{owner}/{repo}/commits/${sha}/check-runs`, 'check_runs');
-  if ('error' in latest) return { line: `unknown at ${at} (${latest.error})`, green: false, none: false, checks: [], contexts: [], superseded: [] };
+  if ('error' in latest) return { line: `unknown at ${at} (${latest.error})`, green: false, none: false, checks: [], advisory: [], contexts: [], superseded: [] };
   const all = readAllPages(ctx, `repos/{owner}/{repo}/commits/${sha}/check-runs?filter=all`, 'check_runs');
-  if ('error' in all) return { line: `unknown at ${at} (${all.error})`, green: false, none: false, checks: [], contexts: [], superseded: [] };
+  if ('error' in all) return { line: `unknown at ${at} (${all.error})`, green: false, none: false, checks: [], advisory: [], contexts: [], superseded: [] };
   const statuses = readAllPages(ctx, `repos/{owner}/{repo}/commits/${sha}/status`, 'statuses');
-  if ('error' in statuses) return { line: `unknown at ${at} (${statuses.error})`, green: false, none: false, checks: [], contexts: [], superseded: [] };
+  if ('error' in statuses) return { line: `unknown at ${at} (${statuses.error})`, green: false, none: false, checks: [], advisory: [], contexts: [], superseded: [] };
   const workflowRuns = readAllPages(ctx, `repos/{owner}/{repo}/actions/runs?head_sha=${sha}`, 'workflow_runs');
-  if ('error' in workflowRuns) return { line: `unknown at ${at} (${workflowRuns.error})`, green: false, none: false, checks: [], contexts: [], superseded: [] };
-  const latestSuites = new Set(latest.items.map(suiteOf).filter(Boolean));
+  if ('error' in workflowRuns) return { line: `unknown at ${at} (${workflowRuns.error})`, green: false, none: false, checks: [], advisory: [], contexts: [], superseded: [] };
+  const latestRawSuites = new Set(latest.items.map(suiteOf).filter(Boolean));
+  const latestPart = partitionAdvisoryChecks(latest.items, workflowRuns.items, latestRawSuites);
+  const latestSuites = new Set([...latestPart.gating.map(suiteOf).filter(Boolean), ...latestPart.ordinaryPrEvalSuites]);
   const latestIds = new Set(latest.items.map(r => String(r.id ?? '')).filter(Boolean));
-  const candidates = [...latest.items, ...all.items.filter(r => suiteOf(r) ? !latestSuites.has(suiteOf(r)) : !!r.id && !latestIds.has(String(r.id)))];
-  const judged = latestRunPerName(candidates);
+  const candidates = [...latest.items, ...all.items.filter(r => !(r.id && latestIds.has(String(r.id))) && (suiteOf(r) ? !latestSuites.has(suiteOf(r)) : !!r.id))];
+  const { gating: gatingCandidates, advisory: advisoryEntries, unexplainedFailedEvalSuites } = partitionAdvisoryChecks(candidates, workflowRuns.items, latestSuites);
+  const gating = latestRunPerName(gatingCandidates);
+  const latestAdvisoryRuns = new Set(latestRunPerName(advisoryEntries.map(e => e.run)));
+  const advisory = advisoryEntries.filter(e => latestAdvisoryRuns.has(e.run)).map(e => e.check);
+  const gatingActiveSuites = new Set(gating.filter(r => r.status !== 'completed' || !PASSING.includes(String(r.conclusion))).map(suiteOf).filter(Boolean));
+  const inFlightQuietSuites = new Set(workflowRuns.items.filter(w => w.status !== 'completed' && !gatingActiveSuites.has(String(w.check_suite_id ?? ''))).map(w => String(w.check_suite_id ?? '')).filter(Boolean));
+  const joblessSuites = new Set([...latestSuites].filter(s => !unexplainedFailedEvalSuites.has(s) && !inFlightQuietSuites.has(s)));
+  const inProgressAdvisoryChecks = workflowRuns.items
+    .filter(w => {
+      const s = String(w.check_suite_id ?? '');
+      return w.status !== 'completed' && !!s && latestRawSuites.has(s) && !latestSuites.has(s);
+    })
+    .map(w => ({
+      name: `${String(w.name ?? w.path ?? 'workflow')} (run ${String(w.id ?? '?')}, in progress)`,
+      status: String(w.status ?? 'in_progress'),
+      conclusion: null as string | null,
+    }));
   const checks = [
-    ...judged.map(c => ({ name: String(c.name ?? ''), status: String(c.status ?? ''), conclusion: c.conclusion === undefined || c.conclusion === null ? null : String(c.conclusion) })),
-    ...joblessRuns(latestSuites, judged, workflowRuns.items),
+    ...gating.map(c => ({ name: String(c.name ?? ''), status: String(c.status ?? ''), conclusion: c.conclusion === undefined || c.conclusion === null ? null : String(c.conclusion) })),
+    ...joblessRuns(joblessSuites, gating, workflowRuns.items),
+    ...inProgressAdvisoryChecks,
   ];
   const verdicts = [
     ...checks.map(c => c.status !== 'completed' ? 'pending' : c.conclusion === 'success' ? 'passed' : c.conclusion === 'skipped' || c.conclusion === 'neutral' ? 'skipped' : 'failed'),
@@ -249,7 +275,8 @@ export function ciAtHead(ctx: QueueContext, sha: string): { line: string; green:
   const count = (v: string) => verdicts.filter(x => x === v).length;
   const [passed, failed, pending, skipped] = [count('passed'), count('failed'), count('pending'), count('skipped')];
   const green = verdicts.length > 0 && pending === 0 && failed === 0;
-  return { line: `${green ? 'green' : pending ? 'pending' : verdicts.length ? 'red' : 'none'} at ${at} (passed=${passed} failed=${failed} pending=${pending} skipped=${skipped})`, green, none: verdicts.length === 0, checks, contexts: statuses.items.map(s => ({ name: String(s.context ?? ''), state: String(s.state ?? '') })), superseded: supersededLines(candidates, judged) };
+  const advSuffix = advisory.length ? ` advisory=${advisory.length}` : '';
+  return { line: `${green ? 'green' : pending ? 'pending' : verdicts.length ? 'red' : 'none'} at ${at} (passed=${passed} failed=${failed} pending=${pending} skipped=${skipped}${advSuffix})`, green, none: verdicts.length === 0, checks, advisory, contexts: statuses.items.map(s => ({ name: String(s.context ?? ''), state: String(s.state ?? '') })), superseded: supersededLines(gatingCandidates, gating) };
 }
 
 /**
