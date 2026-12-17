@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from './spawn-sync';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { deriveReviewStatus, isCriticalFinding, isOpenByAction, isOpenFinding, readJsonl } from './headless-artifacts';
 import { resultLine, type ResultCodeName } from './result-codes';
@@ -9,8 +9,18 @@ import { validateShipRow } from './review-eligibility';
 import { isWellFormedBareLedgerId, parsePassQualifiedLedgerId } from './review-ledger-id';
 import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
 import { thisRunOwner } from './ship-run-record';
+import { withFileLock } from './spend-ledger';
 
 export { isVerifiedOutsideDeferred, prOutsideDiffChecker };
+
+/**
+ * Serialize .review-starts token creation, consumption (--finish), manifest binding (mark --log-start),
+ * and --abort-start inside the project's state directory without touching .git (safe under read-only .git).
+ */
+export function withReviewStartsLock<T>(reviewDir: string, fn: () => T, waitMs = 15_000): T {
+  mkdirSync(reviewDir, { recursive: true, mode: 0o700 });
+  return withFileLock(join(reviewDir, '.review-starts'), fn, { timeoutMs: waitMs, staleMs: 60_000 });
+}
 
 const EDGE_CASE_AUDIT_SKILLS = new Set(['adversarial-review', 'edge-case-audit']);
 const DIFF_REVIEWS = new Set(['review', 'review-fix-check', 'adversarial-review', 'edge-case-audit', 'codex-review', 'design-review-lite', 'ship']);
@@ -189,7 +199,11 @@ function fixRangeBase(skill: string, env: NodeJS.ProcessEnv): string {
   let rows: Record<string, any>[] = [];
   try {
     rows = readFileSync(env.GSTACK_REVIEW_LOG!, 'utf8').split('\n').filter(Boolean).flatMap(line => {
-      try { const row = JSON.parse(line); return record(row) ? [row] : []; } catch { return []; }
+      try {
+        const row = JSON.parse(line);
+        if (!record(row) || isAbortStartAuditRow(row)) return [];
+        return [row];
+      } catch { return []; }
     });
   } catch {}
   const at = rows.findLastIndex(row => sameReviewSkill(row.skill, skill));
@@ -218,6 +232,7 @@ export function captureReviewStart(skill: string, env = process.env, fixRange = 
   const token = crypto.randomUUID();
   writeFileSync(join(dir, `${token}.json`), JSON.stringify({
     skill, repo: env.GSTACK_REVIEW_REPO, branch: env.GSTACK_REVIEW_BRANCH,
+    ...(env.GSTACK_STAMP_COMMIT_FULL && HASH.test(env.GSTACK_STAMP_COMMIT_FULL) ? { head: env.GSTACK_STAMP_COMMIT_FULL.toLowerCase() } : {}),
     wtree: env.GSTACK_STAMP_WTREE, started_at: new Date().toISOString(), ...(o => (o ? { owner: o } : {}))(thisRunOwner()),
     ...(fixBase ? { scope: 'fix-range', fix_base: fixBase } : {}),
   }), { mode: 0o600, flag: 'wx' });
@@ -314,8 +329,24 @@ function deriveWithRows(rec: Record<string, any>, findingsPath: string, sessionK
   return { rec: out, rows: readJsonl(findingsPath).rows };
 }
 
+export function isAbortStartAuditRow(row: unknown): boolean {
+  if (!record(row)) return false;
+  return row.via === 'abort-start'
+    && row.status === 'aborted'
+    && row.completed === false
+    && row.converged === false
+    && row.readers_dispatched === 0
+    && typeof row.aborted_token === 'string' && /^[0-9a-f-]{36}$/i.test(row.aborted_token.trim())
+    && typeof row.aborted_started_at === 'string' && Number.isFinite(Date.parse(row.aborted_started_at))
+    && typeof row.reason === 'string' && row.reason.trim().length > 0
+    && row.review_binding === undefined;
+}
+
 export function bindReview(rec: Record<string, any>, token: string, env = process.env, findingsPath?: string): Record<string, any> {
-  for (const key of ['commit_full', 'tree', 'wtree', 'dirty', 'review_binding', 'review_freshness', 'finish_wtree', 'shared_libs_coverage_version', 'status_source', 'findings_total', 'findings_open', 'findings_resolved', 'findings_file', 'findings_sha256', 'scope', 'fix_base', 'read_only']) delete rec[key];
+  if (rec.via === 'abort-start') {
+    throw new Error('review-log: via="abort-start" is reserved for gstack-review-log --abort-start');
+  }
+  for (const key of ['commit_full', 'tree', 'wtree', 'dirty', 'review_binding', 'review_freshness', 'finish_wtree', 'shared_libs_coverage_version', 'status_source', 'findings_total', 'findings_open', 'findings_resolved', 'findings_file', 'findings_sha256', 'scope', 'fix_base', 'read_only', 'aborted_token', 'aborted_started_at', 'readers_dispatched']) delete rec[key];
   if (typeof rec.range_base === 'string' && rec.range_base.trim() && !/^[0-9a-f]{7,64}$/i.test(rec.range_base.trim())) {
     throw new Error('REVIEW_RANGE_BASE_INVALID: range_base must be a hex commit SHA');
   }
@@ -355,16 +386,57 @@ export function bindReview(rec: Record<string, any>, token: string, env = proces
   }
 
   let start;
-  if (/^[0-9a-f-]{36}$/.test(token)) {
-    const file = join(env.GSTACK_REVIEW_DIR!, '.review-starts', `${token}.json`);
-    try {
-      const saved = readFileSync(file, 'utf8');
-      unlinkSync(file);
-      const parsed = JSON.parse(saved);
-      if (sameReviewSkill(parsed.skill, rec.skill) && parsed.repo === env.GSTACK_REVIEW_REPO &&
-          parsed.branch === env.GSTACK_REVIEW_BRANCH && parsed.wtree) start = parsed;
-    } catch (error: any) {
-      if (error.code !== 'ENOENT') console.error(`gstack-review-log: cannot consume review start: ${error.message}`);
+  if (/^[0-9a-f-]{36}$/i.test(token)) {
+    const normTok = token.toLowerCase();
+    const startsDir = join(env.GSTACK_REVIEW_DIR!, '.review-starts');
+    const primary = join(startsDir, `${normTok}.json`);
+    const file = normTok === token ? primary : join(startsDir, `${token}.json`);
+    let consumed = false;
+    for (const candidate of normTok === token ? [primary] : [file, primary]) {
+      try {
+        const saved = readFileSync(candidate, 'utf8');
+        unlinkSync(candidate);
+        consumed = true;
+        const parsed = JSON.parse(saved);
+        if (sameReviewSkill(parsed.skill, rec.skill) && parsed.repo === env.GSTACK_REVIEW_REPO &&
+            parsed.branch === env.GSTACK_REVIEW_BRANCH && parsed.wtree) start = parsed;
+        break;
+      } catch (error: any) {
+        if (error.code !== 'ENOENT') {
+          consumed = true;
+          console.error(`gstack-review-log: cannot consume review start: ${error.message}`);
+          break;
+        }
+      }
+    }
+    if (!consumed) {
+      const abortPrefix = `${normTok}.json.aborting.`;
+      let abortInProgress = false;
+      try {
+        abortInProgress = readdirSync(startsDir).some(name => name.toLowerCase().startsWith(abortPrefix));
+      } catch { /* startsDir may not exist */ }
+      if (abortInProgress) {
+        throw new Error(`review-log: start token ${token} is currently being aborted via --abort-start`);
+      }
+      if (env.GSTACK_REVIEW_LOG) {
+        let alreadyAborted = false;
+        try {
+          const logText = readFileSync(env.GSTACK_REVIEW_LOG, 'utf8');
+          for (const line of logText.split('\n')) {
+            if (!line.toLowerCase().includes(normTok)) continue;
+            try {
+              const row = JSON.parse(line);
+              if (isAbortStartAuditRow(row) && typeof row.aborted_token === 'string' && row.aborted_token.trim().toLowerCase() === normTok) {
+                alreadyAborted = true;
+                break;
+              }
+            } catch { /* skip malformed line */ }
+          }
+        } catch { /* log may not exist yet */ }
+        if (alreadyAborted) {
+          throw new Error(`review-log: start token ${token} was already aborted via --abort-start`);
+        }
+      }
     }
   }
   if (rec.skill === 'review-fix-check') for (const key of ['fix_check_base', 'run', 'grant', 'pr', 'hunks']) delete rec[key];
@@ -547,7 +619,7 @@ export function rulingGap(
 export function reviewFreshness(rec: Record<string, any>, currentWtree: string, ruled: ReadonlySet<string> = new Set(), gated: ReadonlySet<string> = new Set(),
   baseMerged?: (rec: Record<string, any>, reviewedWtree: string) => { ok: true; note: string } | { ok: false; why: string },
   hasEmptyPrDiff?: (path: string) => boolean): { status: string; reason: string } | undefined {
-  if (!DIFF_REVIEWS.has(rec.skill)) return;
+  if (!DIFF_REVIEWS.has(rec.skill) || isAbortStartAuditRow(rec)) return;
   if (rec.skill === 'ship') return { status: 'UNVERIFIED', reason: 'ship telemetry is not a review pass' };
   const binding = rec.review_binding;
   if (binding?.state === 'changed') {

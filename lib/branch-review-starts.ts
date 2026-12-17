@@ -16,7 +16,7 @@ import { detectGitHost, parseRemoteUrl } from './git-host';
 import { isOpenFinding } from './headless-artifacts';
 import { resolveAuthoritativeRowFindings } from './review-convergence-approvals';
 import { isVerifiedOutsideDeferred, prOutsideDiffChecker } from './review-outside-defer';
-import { isAttemptScopedStopReason, isHardPermanentStopLock, isPermanentConvergenceStop, isTransientOrReversibleStop } from './review-convergence-types';
+import { isAttemptScopedStopReason, isHardPermanentStopLock, isPermanentConvergenceStop, isTransientOrReversibleStop, sanitizeStopReason } from './review-convergence-types';
 import { isReceiptStopPermanentWithLedger, type LocalStopMatchLike } from './review-convergence-voices';
 import { splitAgentNotes, withAgentNotes } from './agent-notes';
 import { prExternalPriorRounds, type PrPriorTotals } from './pr-review-history';
@@ -25,6 +25,7 @@ import { spawnSync } from './spawn-sync';
 import { resolveStateRoot } from './state-root';
 
 export const START_UUID = /^[0-9a-f-]{36}$/i;
+export const ABORTING_START_RE = /^([0-9a-f-]{36})\.json\.aborting\.[^/\\]+$/i;
 const START_SKILLS = new Set(['review', 'review-fix-check', 'adversarial-review', 'edge-case-audit', 'codex-review', 'ship']);
 const VOICE_START_SKILLS = new Set(['adversarial-review', 'edge-case-audit', 'codex-review']);
 const SHA40_RE = /^[0-9a-f]{40,64}$/i;
@@ -581,7 +582,7 @@ export interface ManifestStartMeta {
   round_id?: string; bound_head?: string; bound_tree?: string; read_only?: boolean; retired_zero_readers?: boolean;
   convergence_mode?: boolean; convergence_round?: number; convergence_r4_approval?: string;
   out?: string; pass?: string; next?: string; ledger?: string; diff_base?: string;
-  voices_only?: boolean; log_starts?: Record<string, unknown>;
+  voices_only?: boolean; citation?: unknown; log_starts?: Record<string, unknown>;
   plan_lines?: string[];
   readers?: ManifestReaderMeta[];
   sweeps?: Record<string, { start?: unknown; end?: unknown; history?: unknown[] }>;
@@ -664,13 +665,18 @@ export function isSelfDeadlockCapRefusal(
  * at the same (head, tree) with started_at > stop.at (for read-only verification passes, only
  * once completed). Never supersedes stops with blockers.
  */
+export function isAmbiguousStartReason(reason?: string): boolean {
+  return typeof reason === 'string' && /AMBIGUOUS_REVIEW_START|unconsumed unmatched review start\(s\)/i.test(sanitizeStopReason(reason));
+}
+
 export function isSupersededCapRefusal(
   stop: { source: string; head: string; tree: string; at: string; unresolved_blockers: readonly string[]; reason?: string; reversible_opt_out?: true; transient_refusal?: true },
   rev: { head: string; tree: string },
   state: {
     rounds: number;
     cap: number;
-    records: readonly { source: string; voices_only?: true; read_only?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string }[];
+    unconsumedStarts?: number;
+    records: readonly { source: string; voices_only?: true; read_only?: true; read_only_revoked?: true; status?: string; completed_at?: string; head: string; tree: string; started_at: string }[];
   },
 ): boolean {
   if (stop.source !== 'cap-refusal') return false;
@@ -679,10 +685,16 @@ export function isSupersededCapRefusal(
   if (!isReversibleOrAttempt && stop.unresolved_blockers.some(b => b && b !== '?::')) return false;
   if (stop.head !== rev.head || stop.tree !== rev.tree) return false;
   if (state.rounds < state.cap) return true;
+  if (
+    state.unconsumedStarts === 0
+    && isAmbiguousStartReason(stop.reason)
+    && !stop.unresolved_blockers.includes('?::')
+    && !stop.unresolved_blockers.some(b => b && b !== '?::')
+  ) return true;
   const stopMs = Date.parse(stop.at);
   if (!Number.isFinite(stopMs)) return false;
   return state.records.some(r => {
-    if (r.source !== 'dispatch' || r.voices_only) return false;
+    if (r.source !== 'dispatch' || r.voices_only || r.read_only_revoked) return false;
     if (r.head !== rev.head || r.tree !== rev.tree) return false;
     const mustBeCompleted = Boolean(r.read_only) || isReversibleOrAttempt;
     if (mustBeCompleted && (!r.completed_at || (r.status !== 'clean' && r.status !== 'issues_found'))) return false;
@@ -732,7 +744,7 @@ function manifestLogStartTokens(manifestFile?: string): string[] {
     if (!parsed?.log_starts || typeof parsed.log_starts !== 'object') return [];
     return Object.values(parsed.log_starts)
       .filter((v): v is string => typeof v === 'string' && START_UUID.test(v.trim()))
-      .map(v => v.trim());
+      .map(v => v.trim().toLowerCase());
   } catch { return []; }
 }
 
@@ -754,9 +766,15 @@ export function readUnconsumedStarts(
   try { files = fs.readdirSync(startsDir).sort(); } catch { return []; }
   const out: UnconsumedReviewStart[] = [];
   for (const name of files) {
-    if (!name.endsWith('.json')) continue;
-    const token = name.slice(0, -5);
-    if (!START_UUID.test(token) || boundTokens.has(token)) continue;
+    let token: string | null = null;
+    if (name.endsWith('.json')) {
+      const base = name.slice(0, -5);
+      if (START_UUID.test(base)) token = base;
+    } else {
+      const m = ABORTING_START_RE.exec(name);
+      if (m) token = m[1]!;
+    }
+    if (!token || boundTokens.has(token.toLowerCase())) continue;
     const full = path.join(startsDir, name);
     try {
       const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as Record<string, unknown>;
@@ -835,9 +853,9 @@ export function matchesOriginalInterruptedManifest(
   const manifestTokens = new Set(
     Object.values(meta.log_starts ?? {})
       .filter((v): v is string => typeof v === 'string' && START_UUID.test(v.trim()))
-      .map(v => v.trim()),
+      .map(v => v.trim().toLowerCase()),
   );
-  return unconsumedStarts.every(s => manifestTokens.has(s.token));
+  return unconsumedStarts.every(s => manifestTokens.has(s.token.toLowerCase()));
 }
 
 export interface EvidenceFormatInput {
@@ -922,7 +940,7 @@ export function formatAmbiguousStartLines(params: {
     params.evidenceLine,
     `PRESERVED_EVIDENCE: ${params.preserved}`,
     `UNRESOLVED_BLOCKERS: ${params.blockers}`,
-    'HUMAN_DISPOSITION_REQUIRED: resume the original interrupted pass with its matching pass-manifest.json and record its result via gstack-review-log --finish <token>, or park branch for human reconciliation (crew/docs/troubleshooting.md#pr-round-cap)',
+    'HUMAN_DISPOSITION_REQUIRED: resume the original interrupted pass with its matching pass-manifest.json and record its result via gstack-review-log --finish <token>, release a proven unused 0-reader start on unchanged clean HEAD via gstack-review-log --abort-start <token> --reason \'<why>\', or park branch for human reconciliation (crew/docs/troubleshooting.md#pr-round-cap)',
   ];
 }
 
